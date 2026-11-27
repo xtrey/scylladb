@@ -41,6 +41,10 @@ import lcov_utils
 
 del sys.path[0]
 import concurrent.futures
+import math
+import shutil
+import tempfile
+import time
 from urllib.parse import quote, unquote
 
 # NOTE: A lot of the functions in this file uses the form: func(*, param1, param2....)
@@ -497,6 +501,21 @@ MergeProfilesResult = namedtuple(
 )
 
 
+async def _timed(coro: Coroutine, label: str):
+    start = time.monotonic()
+    result = await coro
+    return result, time.monotonic() - start, label
+
+
+def _log_command_times(logger: LoggerType, step: str, timed_results) -> list:
+    """Log how many commands `step` ran, their summed time and the slowest; return their results."""
+    if timed_results:
+        _, slowest, label = max(timed_results, key = lambda r: r[1])
+        logger.info(f"{step}: {len(timed_results)} commands, {sum(r[1] for r in timed_results):.1f}s summed, "
+                    f"slowest {slowest:.2f}s ({label})")
+    return [r[0] for r in timed_results]
+
+
 # TODO: Add a "smart" option which will remap symbols and avoid collision in the index
 @traced_func
 async def merge_profiles(
@@ -527,50 +546,55 @@ async def merge_profiles(
     """
     profiles = [Path(p) for p in profiles]
     path_for_merged = Path(path_for_merged)
+
+    async def run_profdata(params: List) -> Optional[RuntimeError]:
+        logger.debug(f"running command: llvm-profdata {' '.join([str(p) for p in params])}")
+        proc = await create_subprocess_exec("llvm-profdata", *params, stderr = PIPE, stdout = DEVNULL)
+        _, stderr = await proc.communicate()
+        return RuntimeError(f"llvm-profdata {params[0]} failed: {stderr.decode()}") if proc.returncode != 0 else None
+
+    sparse_param = ["--sparse"] if sparse else []
+    # Index every raw profile first: reading binary ids from a raw profile parses all of it
+    # (~0.7s for a scylla-sized one), while from an indexed one it is instant.
+    indexed = [path_for_merged / f".{i}_{profile.stem}.profdata" for i, profile in enumerate(profiles)]
+    index_errors = _log_command_times(logger, "indexing", await gather_limited_concurrency(
+        *(_timed(run_profdata(["merge", *sparse_param, profile, "-o", out]), profile.name)
+          for profile, out in zip(profiles, indexed)),
+        semaphore = semaphore,
+        logger = logger,
+    ))
+    errors = [e for e in index_errors if e]
+    if errors:
+        [p.unlink(missing_ok = True) for p in indexed]
+        return MergeProfilesResult([], profiles if clear_on_success else [], errors)
+    if clear_on_success:
+        [profile.unlink() for profile in profiles]
+
     profile_ids = await gather_limited_concurrency(
-        *(get_profiled_binary_ids(path = profile, logger = logger) for profile in profiles),
+        *(get_profiled_binary_ids(path = profile, logger = logger) for profile in indexed),
         semaphore = semaphore,
         logger = logger,
     )
-    [ids.sort() for ids in profile_ids]
     profile_merge_map = {}
-    for ids, profile in zip(profile_ids, profiles):
-        profile_merge_map.setdefault(tuple(ids), set()).add(profile)
+    for ids, profile in zip(profile_ids, indexed):
+        profile_merge_map.setdefault(tuple(sorted(ids)), []).append(profile)
 
-    async def do_merge_profile(
-        ids: Iterable[str], profiles: Iterable[PathLike]
-    ):
+    async def do_merge_profile(ids: Iterable[str], group: List[Path]) -> MergeProfilesResult:
         destination_profile = path_for_merged / ("_".join(ids) + ".profdata")
-        params = (
-            ["merge"]
-            + (["--sparse"] if sparse else [])
-            + list(profiles)
-            + ["-o", destination_profile]
-        )
-        logger.debug(
-            f"running command: llvm-profdata {' '.join([str(p) for p in params])}"
-        )
-        proc = await create_subprocess_exec(
-            "llvm-profdata", *params, stderr = PIPE, stdout = DEVNULL
-        )
-        _, stderr = await proc.communicate()
-        error_undeleted_files = []
-        if proc.returncode != 0:
-            if clear_on_success:
-                error_undeleted_files.extend(profiles)
-            return MergeProfilesResult(
-                [],
-                error_undeleted_files,
-                [RuntimeError(f"Could not merge {profiles}: {stderr.decode()}")],
-            )
-        if clear_on_success:
-            [profile.unlink() for profile in profiles]
+        if len(group) == 1:
+            group[0].rename(destination_profile)
+            return MergeProfilesResult([destination_profile], [], [])
+        error = await run_profdata(["merge", *sparse_param, *group, "-o", destination_profile])
+        if error:
+            # The raw profiles are gone already, so keep the indexed ones.
+            return MergeProfilesResult([], group, [error])
+        [p.unlink() for p in group]
         return MergeProfilesResult([destination_profile], [], [])
 
-    merging_tasks = [
-        do_merge_profile(ids, profiles) for ids, profiles in profile_merge_map.items()
-    ]
-    merging_results = await gather_limited_concurrency(*merging_tasks, semaphore = semaphore)
+    merging_results = await gather_limited_concurrency(
+        *(do_merge_profile(ids, group) for ids, group in profile_merge_map.items()),
+        semaphore = semaphore,
+    )
     return MergeProfilesResult(
         sum([mpr.generated_profiles for mpr in merging_results], []),
         sum([mpr.error_undeleted_files for mpr in merging_results], []),
@@ -666,16 +690,18 @@ async def profdata_to_lcov(
             profile.unlink()
 
     conversion_tasks = [
-        do_profdata_to_lcov(profile, profile_ids)
+        _timed(do_profdata_to_lcov(profile, profile_ids), Path(id_to_files_map[profile_ids[0]]).name if profile_ids else profile.name)
         for profile, profile_ids in zip(profiles, per_profile_ids)
     ]
-    await gather_limited_concurrency(*conversion_tasks, semaphore = semaphore)
+    _log_command_times(logger, "llvm-cov export", await gather_limited_concurrency(*conversion_tasks, semaphore = semaphore))
 
 
 LCOV_INCLUDE_BRANCH_DATA_PARAMS = ["--rc", "lcov_branch_coverage=1"]
 LCOV_TAG_WITH_TEST_SHELL_CMD = (
     "sed 's/^TN:.*/TN:{test_name}/g' {input_lcov} > {output_lcov}"
 )
+
+LCOV_MERGE_MIN_FAN_IN = 16
 
 @traced_func
 async def lcov_combine_traces(
@@ -706,60 +732,65 @@ async def lcov_combine_traces(
     loop = asyncio.get_running_loop()
 
     lcovs = [Path(lcov) for lcov in lcovs]
+    if not lcovs:
+        raise ValueError("no lcov traces to combine")
 
     if files_per_chunk is None or files_per_chunk > len(lcovs):
         files_per_chunk = len(lcovs)
+    files_per_chunk = max(files_per_chunk, 2)
 
-    def merge_lcovs(lcov_spec: List[Union[lcov_utils.LcovFile, Path]]):
-        lcov_objs: List[lcov_utils.LcovFile] = []
-        if (len(lcov_spec) == 1) and isinstance(lcov_spec[0], lcov_utils.LcovFile):
-            return lcov_spec[0]
-        for lcov in lcov_spec:
-            if isinstance(lcov, Path):
-                lcov_objs.append(lcov_utils.LcovFile(lcov))
-            else:
-                lcov_objs.append(lcov)
-        lcov_result = lcov_utils.LcovFile()
-
-        for lcov in lcov_objs:
-            if test_tag:
-                lcov.tag_with_test(test_tag)
-            lcov_result.union(lcov)
-        return lcov_result
-
-    files_to_merge = lcovs
-    # Consume all of the available concurrency in the semaphore
-    concurrency = 0
-    while not semaphore.locked():
+    # Take a slot, plus whatever else is free up to the worker count this merge can use, so a
+    # small merge doesn't hold slots other suites' conversions are waiting for.
+    await semaphore.acquire()
+    concurrency = 1
+    while concurrency < math.ceil(len(lcovs) / LCOV_MERGE_MIN_FAN_IN) and not semaphore.locked():
         await semaphore.acquire()
         concurrency += 1
     try:
-        with concurrent.futures.ThreadPoolExecutor(concurrency) as executor:
-            while len(files_to_merge) > 1:
-                files_to_merge = [
-                    files_to_merge[i : i + files_per_chunk]
-                    for i in range(0, len(files_to_merge), files_per_chunk)
-                ]
-                merge_funcs = [partial(merge_lcovs, chunk) for chunk in files_to_merge]
-                # We use "normal" gather here since we have the concurrency limited by the executor
+        tmp_parent = Path(output_lcov).parent if output_lcov else lcovs[0].parent
+        # Parsing lcov is pure Python, so threads serialize on the GIL: merge in processes that
+        # exchange file paths rather than parsed objects.
+        with tempfile.TemporaryDirectory(dir = tmp_parent, prefix = ".lcov_merge_") as tmp_dir, \
+             concurrent.futures.ProcessPoolExecutor(concurrency) as executor:
+            files_to_merge = lcovs
+            merge_round = 0
+            while True:
+                # Split so every worker gets a chunk of at least LCOV_MERGE_MIN_FAN_IN files:
+                # load_union skips the records the files share, so wide merges are cheap and every
+                # extra round costs a full parse and write.
+                chunk_size = min(files_per_chunk, max(LCOV_MERGE_MIN_FAN_IN, math.ceil(len(files_to_merge) / concurrency)))
+                chunks = [files_to_merge[i : i + chunk_size]
+                          for i in range(0, len(files_to_merge), chunk_size)]
+                outputs = [Path(tmp_dir) / f"{merge_round}_{i}.info" for i in range(len(chunks))]
+                # Tag only once, on the source files.
+                tag = test_tag if merge_round == 0 else None
                 files_to_merge = await asyncio.gather(
-                    *(loop.run_in_executor(executor, func) for func in merge_funcs)
+                    *(loop.run_in_executor(executor, _merge_lcov_files, chunk, out, tag)
+                      for chunk, out in zip(chunks, outputs))
                 )
-            result: List[lcov_utils.LcovFile] = await loop.run_in_executor(
-                executor, partial(merge_lcovs, files_to_merge)
-            )
+                merge_round += 1
+                if len(files_to_merge) == 1:
+                    break
             if output_lcov:
-                result.write(output_lcov)
+                shutil.move(files_to_merge[0], output_lcov)
                 if clear_on_success:
                     for lcov in lcovs:
-                        if isinstance(lcov, Path):
-                            lcov.unlink()
+                        lcov.unlink()
             else:
-                return result
+                return lcov_utils.LcovFile(files_to_merge[0])
     finally:
         # Release all consumed concurrency back into the semaphore
         for _ in range(concurrency):
             semaphore.release()
+
+
+def _merge_lcov_files(lcovs: List[Path], output: Path, test_tag: Optional[str]) -> Path:
+    """Process-pool worker for lcov_combine_traces: merge `lcovs` into `output`."""
+    result = lcov_utils.LcovFile().load_union(lcovs)
+    if test_tag:
+        result.tag_with_test(test_tag)
+    result.write(output, generate_empty = True, incompatible_empty = True)
+    return output
 
 @traced_func
 async def html_fixup(*, html_dir: Path):
@@ -792,13 +823,15 @@ async def merge_profiles_cmd(args):
     result_path = Path(args.result_path)
     if not result_path.exists():
         result_path.mkdir(parents = True, exist_ok = True)
-    await merge_profiles(
+    result = await merge_profiles(
         profiles = profiles,
         path_for_merged = result_path,
         clear_on_success = args.clear_on_success,
         semaphore = args.concurrency,
         logger = COVERAGE_TOOLS_LOGGER,
     )
+    if result.errors:
+        raise RuntimeError(f"Failed to merge profiles: {result.errors}")
 
 
 @traced_func

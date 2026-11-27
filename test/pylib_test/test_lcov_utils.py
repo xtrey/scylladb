@@ -5,10 +5,12 @@
 #
 """Tests for merging lcov traces produced by different binaries."""
 
+import asyncio
 import pathlib
 import xml.etree.ElementTree as ET
 
-from test.pylib.lcov_utils import LcovFile
+from test.pylib.coverage_utils import lcov_combine_traces
+from test.pylib.lcov_utils import LcovFile, LcovRecord
 
 
 def trace(fn_line: int) -> str:
@@ -59,3 +61,54 @@ def test_cobertura_report(tmp_path: pathlib.Path) -> None:
         {"number": "3", "hits": "0", "branch": "false"},
         {"number": "5", "hits": "2", "branch": "true", "condition-coverage": "50% (1/2)"},
     ]
+
+
+def test_combine_traces_in_worker_processes(tmp_path: pathlib.Path) -> None:
+    """lcov_combine_traces merges in several rounds of worker processes; the
+    result must hold the hits of every input, whether written or returned."""
+    paths = []
+    for i in range(5):
+        paths.append(tmp_path / f"{i}.info")
+        paths[-1].write_text(trace(67))
+
+    async def combine(**kwargs):
+        return await lcov_combine_traces(lcovs = paths, files_per_chunk = 2,
+                                         semaphore = asyncio.Semaphore(2), **kwargs)
+
+    asyncio.run(combine(output_lcov = tmp_path / "merged.info"))
+    for merged in (LcovFile(tmp_path / "merged.info"), asyncio.run(combine())):
+        record = next(iter(merged.records.values()))
+        assert record.line_hits == {67: 5, 71: 5}
+    assert not list(tmp_path.glob(".lcov_merge_*"))
+
+
+RECORD = (
+    "SF:utils/uuid.cc\n"
+    "FN:3,f\n"
+    "FNDA:2,f\n"
+    "DA:3,2\n"
+    "DA:5,0\n"
+    "BRDA:5,0,0,2\n"
+    "BRDA:5,0,1,-\n"
+)
+
+
+def test_parse_matches_add_line() -> None:
+    """LcovRecord.parse is a fast path of add_line and must parse the same record."""
+    expected = LcovRecord()
+    for line in (RECORD + "end_of_record").splitlines():
+        expected.add_line(line)
+    assert vars(LcovRecord.parse(RECORD)) == vars(expected)
+
+
+def test_load_union_matches_union(tmp_path: pathlib.Path) -> None:
+    """load_union parses a repeated record once and scales its hits, which must equal
+    the union of the loaded files: hits add up, an unknown branch (-) stays unknown."""
+    paths = [tmp_path / f"{i}.info" for i in range(3)]
+    for path in paths:
+        path.write_text(f"TN:\n{RECORD}end_of_record\n{trace(67)}")
+    expected = LcovFile(paths[0]).union(LcovFile(paths[1])).union(LcovFile(paths[2]))
+    assert LcovFile().load_union(paths) == expected
+    [record] = [r for r in expected.records.values() if r.source_file.name == "uuid.cc"]
+    assert record.function_hits == {(3, "f"): 6}
+    assert record.branch_hits == {(5, 0, 0): 6, (5, 0, 1): None}

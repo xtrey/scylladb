@@ -91,6 +91,7 @@ import logging
 import multiprocessing
 import os
 import resource
+import shutil
 import time
 
 import humanfriendly
@@ -514,12 +515,50 @@ async def main() -> int:
     return exit_code
 
 
+def _coverage_counts(records) -> list[tuple[str, int, int]]:
+    records = list(records)
+    return [(kind, sum(getattr(r, f"{kind}_hit") for r in records), sum(getattr(r, f"{kind}_found") for r in records))
+            for kind in ("lines", "functions", "branches")]
+
+
+def _rate(hit: int, found: int) -> str:
+    return f"{100 * hit / found:.1f}%" if found else "-"
+
+
+def coverage_summary(trace: lcov_utils.LcovFile) -> list[str]:
+    """The `lcov --summary` lines for `trace`."""
+    lines = ["Summary coverage rate:\n"]
+    for kind, hit, found in _coverage_counts(trace.records.values()):
+        lines.append(f"  {(kind + '.' * 11)[:11]}: {_rate(hit, found)} ({hit} of {found} {kind})\n")
+    return lines
+
+
+def coverage_per_file_list(trace: lcov_utils.LcovFile) -> list[str]:
+    """Per source file line/function/branch rates, like `lcov --list`."""
+    per_file = {}
+    for record in trace.records.values():
+        per_file.setdefault(str(record.source_file), []).append(record)
+    rows = ["\nFile | Lines | Functions | Branches\n"]
+    for path in sorted(per_file):
+        rates = [f"{_rate(hit, found)} {found}" for _, hit, found in _coverage_counts(per_file[path])]
+        rows.append(f"{path} | {' | '.join(rates)}\n")
+    return rows
+
+
 async def process_coverage(options):
     total_processing_time = time.time()
+    # test.py configures no logging, so without this the per-step timings below were dropped.
+    coverage_logger = logging.getLogger("coverage")
+    coverage_logger.setLevel(logging.INFO)
+    coverage_logger.propagate = False
+    for handler in (logging.StreamHandler(sys.stdout),
+                    logging.FileHandler(pathlib.Path(options.tmpdir) / "coverage.log")):
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        coverage_logger.addHandler(handler)
     logger = LogPrefixAdapter(logging.getLogger("coverage"), {'prefix' : 'coverage'})
     modes_for_coverage = options.coverage_modes
-    # use about 75% of the machine's processing power.
-    concurrency = max(int(multiprocessing.cpu_count() * 0.75), 1)
+    # The tests are done by now, so the whole machine is free.
+    concurrency = multiprocessing.cpu_count()
     logger.info(f"Processing coverage information for modes: {modes_for_coverage}, using {concurrency} cpus")
     semaphore = asyncio.Semaphore(concurrency)
     build_paths = [pathlib.Path(f"build/{mode}") for mode in modes_for_coverage]
@@ -587,7 +626,8 @@ async def process_coverage(options):
                                   identifier = "root",
                                   data = Stats("Coverage Processing Stats", 0, 0))
 
-    for name, mode, coverage_path in ran_suites:
+    # Suites are independent; their llvm tools share `semaphore`, so they can run concurrently.
+    async def process_suite(name, mode, coverage_path):
         # 1. Transform every suite raw profiles into indexed profiles
         raw_profiles = list(coverage_path.glob("*.profraw"))
         if len(raw_profiles) == 0:
@@ -595,7 +635,7 @@ async def process_coverage(options):
                 "1. The binaries are killed instead of terminating which bypasses profile dump.\n\t"
                 "2. The suite tempres with the LLVM_PROFILE_FILE which causes the profile to be dumped\n\t"
                 "   to somewhere else.")
-            continue
+            return
         mode_stats = stats.get_node(mode)
         if not mode_stats:
             mode_stats = stats.create_node(tag = time.time(),
@@ -680,16 +720,13 @@ async def process_coverage(options):
         target_trace_file = coverage_path / (name + ".info")
         if len(trace_files) == 0: # No coverage data, can skip
             logger.warning(f"{name} in mode  {mode}: No coverage tracefiles found")
-            continue
-        elif len(trace_files) == 1: # No need to merge, we can just rename the file
-            trace_files[0].rename(str(target_trace_file))
-        else:
-            await coverage_utils.lcov_combine_traces(lcovs = trace_files,
-                                                     output_lcov = target_trace_file,
-                                                     clear_on_success = (not options.coverage_keep_lcovs),
-                                                     files_per_chunk = 10,
-                                                     semaphore = semaphore,
-                                                     logger = logger)
+            return
+        # Merge even a single file: it normalizes llvm-cov's output, so the merges below may just copy.
+        await coverage_utils.lcov_combine_traces(lcovs = trace_files,
+                                                 output_lcov = target_trace_file,
+                                                 clear_on_success = (not options.coverage_keep_lcovs),
+                                                 semaphore = semaphore,
+                                                 logger = logger)
         lcov_merge_stats_node = stats.get_node(mode_stats.identifier + LCOV_SUITES_MEREGE_STATS)
         if not lcov_merge_stats_node:
             lcov_merge_stats_node = stats.create_node(tag = time.time(),
@@ -707,19 +744,28 @@ async def process_coverage(options):
         suits_trace_files.setdefault(mode, {})[name] = target_trace_file
         logger.info(f"{name}: Done combinig lcov trace files - {humanfriendly.format_timespan(stat.data.time)}")
 
+    await asyncio.gather(*(process_suite(*suite) for suite in ran_suites))
+    if not suits_trace_files:
+        logger.warning("No coverage trace files were produced, skipping the reports.")
+        return
+
+    async def combine_merged_traces(traces, target):
+        traces = list(traces)
+        if len(traces) == 1: # Already a merge output, so normalized.
+            shutil.copyfile(traces[0], target)
+        else:
+            await coverage_utils.lcov_combine_traces(lcovs = traces, output_lcov = target,
+                                                     semaphore = semaphore, logger = logger)
+
     #4. combine the suite lcovs into per mode trace files
     modes_trace_files  = {}
-    for mode, suite_traces in suits_trace_files.items():
+    for mode, suite_traces in sorted(suits_trace_files.items()):
 
         target_trace_file = coverage_utils.coverage_dir(pathlib.Path(options.tmpdir) / mode) / f"{mode}_coverage.info"
         start_time = time.time()
         logger.info(f"Consolidating trace files for mode {mode}.")
-        await coverage_utils.lcov_combine_traces(lcovs = suite_traces.values(),
-                                                 output_lcov = target_trace_file,
-                                                 clear_on_success = False,
-                                                 files_per_chunk = 10,
-                                                 semaphore = semaphore,
-                                                 logger = logger)
+        # Suites finish in any order; merge in a fixed one so the trace is reproducible.
+        await combine_merged_traces([suite_traces[name] for name in sorted(suite_traces)], target_trace_file)
         mode_stats = stats[mode]
         stat = stats.create_node(tag = time.time(),
                                  identifier = mode_stats.identifier + LCOV_MODES_MERGE_STATS,
@@ -733,29 +779,24 @@ async def process_coverage(options):
     logger.info(f"Consolidating all trace files for this run.")
     start_time = time.time()
     target_trace_file = pathlib.Path(options.tmpdir) / "test_coverage.info"
-    await coverage_utils.lcov_combine_traces(lcovs = modes_trace_files.values(),
-                                             output_lcov = target_trace_file,
-                                             clear_on_success = False,
-                                             files_per_chunk = 10,
-                                             semaphore = semaphore,
-                                             logger = logger)
+    await combine_merged_traces(modes_trace_files.values(), target_trace_file)
     stats.create_node(tag = time.time(),
                       identifier = LCOV_MERGE_ALL_STATS,
                       parent = ROOT_NODE,
                       data = Stats(LCOV_MERGE_ALL_STATS, None, time.time() - start_time))
     logger.info(f"Done consolidating all trace files for this run - time: {humanfriendly.format_timespan(time.time() - start_time)}.")
 
-    logger.info(f"Creating textual report.")
-    proc = await asyncio.create_subprocess_shell(f"lcov --summary --rc lcov_branch_coverage=1 {options.tmpdir}/test_coverage.info 2>/dev/null > {options.tmpdir}/test_coverage_report.txt")
-    await proc.wait()
-    with open(pathlib.Path(options.tmpdir) /"test_coverage_report.txt") as f:
-        summary = f.readlines()
-    proc = await asyncio.create_subprocess_shell(f"lcov --list --rc lcov_branch_coverage=1 {options.tmpdir}/test_coverage.info  2>/dev/null >> {options.tmpdir}/test_coverage_report.txt")
-    await proc.wait()
+    logger.info(f"Creating textual and Cobertura reports.")
+    # Read the final trace once and summarize it here: `lcov --summary` and `lcov --list` re-parse it in Perl.
+    final_trace = lcov_utils.LcovFile(target_trace_file)
+    summary = coverage_summary(final_trace)
+    with open(pathlib.Path(options.tmpdir) / "test_coverage_report.txt", "w") as f:
+        f.writelines(summary)
+        f.writelines(coverage_per_file_list(final_trace))
     logger.info(f"Done creating textual report. ({options.tmpdir}/test_coverage_report.txt)")
 
     cobertura_report = pathlib.Path(options.tmpdir) / "test_coverage.cobertura.xml"
-    lcov_utils.LcovFile(target_trace_file).write_cobertura(cobertura_report)
+    final_trace.write_cobertura(cobertura_report)
     logger.info(f"Done creating the Cobertura report for SonarQube. ({cobertura_report})")
     total_processing_time = time.time() - total_processing_time
     ROOT_NODE.data.time = total_processing_time
