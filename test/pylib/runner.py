@@ -329,7 +329,7 @@ def coverage_env(request: pytest.FixtureRequest, build_mode: str, suite_log_dir:
         # this way is that the storage will not be bloated with coverage files (each can weigh 10s of MBs so for several
         # thousands of tests it can easily reach 10 of GBs)
         # ref: https://clang.llvm.org/docs/SourceBasedCodeCoverage.html#running-the-instrumented-program
-        return {"LLVM_PROFILE_FILE": str(coverage_dir(suite_log_dir) / suite_config.name / "%m.profraw")}
+        return {"LLVM_PROFILE_FILE": str(coverage_dir(suite_log_dir) / "%m.profraw")}
     return {}
 
 

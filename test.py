@@ -94,8 +94,6 @@ import resource
 import shutil
 import time
 
-import humanfriendly
-import treelib
 
 from scripts import coverage
 from test import ALL_MODES, BUILD_DIR, HOST_ID, TOP_SRC_DIR, path_to, use_traditional_build, DEBUG_MODES, SANITIZE_MODE
@@ -579,219 +577,63 @@ async def process_coverage(options):
     logger.info("Done getting binary ids for coverage conversion")
     sources_to_exclude = [line for line in open("coverage_excludes.txt", 'r').read().split('\n') if line and not line.startswith('#')]
 
-    # The retired TestSuite registry used to hand out the suites that ran; the
-    # pytest runner instead writes per-suite raw profiles to
-    # `<tmpdir>/<mode>/coverage/<suite>/*.profraw`, so discover them from disk.
-    ran_suites = []
-    for mode in modes_for_coverage:
-        coverage_root = coverage_utils.coverage_dir(pathlib.Path(options.tmpdir) / mode)
-        if not coverage_root.is_dir():
-            continue
-        for suite_dir in sorted(p for p in coverage_root.iterdir() if p.is_dir()):
-            ran_suites.append((suite_dir.name, mode, suite_dir))
+    # All suites of a mode write their raw profiles into one directory, so a binary run
+    # by several suites (e.g. Scylla) has one profile per mode.
+    async def process_mode(mode):
+        coverage_path = coverage_utils.coverage_dir(pathlib.Path(options.tmpdir) / mode)
+        raw_profiles = sorted(coverage_path.glob("*.profraw"))
+        if not raw_profiles:
+            logger.warning(f"Couldn't find any raw profiles for mode '{mode}' in {coverage_path}: either no "
+                           "instrumented binary ran, or they were killed instead of terminating, which skips "
+                           "the profile dump.")
+            return None
 
-    def pathsize(path : pathlib.Path):
-        if path.is_file():
-            return os.path.getsize(path)
-        elif path.is_dir():
-            return sum([os.path.getsize(f) for f in path.glob("**/*") if f.is_file()])
-        else:
-            return 0
-    class Stats:
-        def __init__(self, name = "", size = 0, time = 0) -> None:
-            self.name = name
-            self.size = size
-            self.time = time
-        def __add__(self, other):
-            return Stats(self.name,
-                         size = self.size + other.size,
-                         time = self.time + other.time)
-        def __str__(self):
-            name = f"{self.name} - " if self.name else ""
-            fields = []
-            if self.size:
-                fields.append(f"size: {humanfriendly.format_size(self.size)}")
-            if self.time:
-                fields.append(f"time: {humanfriendly.format_timespan(self.time)}")
-            fields = ', '.join(fields)
-            return f"{name}{fields}"
-        @property
-        def asstring(self):
-            return str(self)
-
-    # a nested map of: mode -> suite -> unified_coverage_file
-    suits_trace_files = {}
-    stats = treelib.Tree()
-
-    RAW_PROFILE_STATS = "raw profiles"
-    INDEXED_PROFILE_STATS = "indexed profiles"
-    LCOV_CONVERSION_STATS = "lcov conversion"
-    LCOV_SUITES_MEREGE_STATS = "lcov per suite merge"
-    LCOV_MODES_MERGE_STATS = "lcov merge for mode"
-    LCOV_MERGE_ALL_STATS = "lcov merge all stats"
-    ROOT_NODE = stats.create_node(tag = time.time(),
-                                  identifier = "root",
-                                  data = Stats("Coverage Processing Stats", 0, 0))
-
-    # Suites are independent; their llvm tools share `semaphore`, so they can run concurrently.
-    async def process_suite(name, mode, coverage_path):
-        # 1. Transform every suite raw profiles into indexed profiles
-        raw_profiles = list(coverage_path.glob("*.profraw"))
-        if len(raw_profiles) == 0:
-            logger.warning(f"Couldn't find any raw profiles for suite '{name}' in mode '{mode}' ({coverage_path}):\n\t"
-                "1. The binaries are killed instead of terminating which bypasses profile dump.\n\t"
-                "2. The suite tempres with the LLVM_PROFILE_FILE which causes the profile to be dumped\n\t"
-                "   to somewhere else.")
-            return
-        mode_stats = stats.get_node(mode)
-        if not mode_stats:
-            mode_stats = stats.create_node(tag = time.time(),
-                                           identifier = mode,
-                                           parent = ROOT_NODE,
-                                           data = Stats(f"{mode} mode processing stats", 0, 0))
-
-        raw_stats_node = stats.get_node(mode_stats.identifier + RAW_PROFILE_STATS)
-        if not raw_stats_node:
-            raw_stats_node = stats.create_node(tag = time.time(),
-                                               identifier = mode_stats.identifier + RAW_PROFILE_STATS,
-                                               parent = mode_stats,
-                                               data = Stats(RAW_PROFILE_STATS, 0, 0))
-        stat = stats.create_node(tag = time.time(),
-                                 identifier = raw_stats_node.identifier + name,
-                                 parent = raw_stats_node,
-                                 data = Stats(name, pathsize(coverage_path), 0))
-        raw_stats_node.data += stat.data
-        mode_stats.data.time += stat.data.time
-        mode_stats.data.size = max(mode_stats.data.size, raw_stats_node.data.size)
-
-
-        logger.info(f"{name}: Converting raw profiles into indexed profiles - {stat.data}.")
-        start_time = time.time()
+        # 1. Index the raw profiles, merging the ones of the same binary.
+        step_start = time.time()
         merge_result = await coverage_utils.merge_profiles(profiles = raw_profiles,
-                                            path_for_merged = coverage_path,
-                                            clear_on_success = (not options.coverage_keep_raw),
-                                            semaphore = semaphore,
-                                            logger = logger)
-        indexed_stats_node = stats.get_node(mode_stats.identifier +INDEXED_PROFILE_STATS)
-        if not indexed_stats_node:
-            indexed_stats_node = stats.create_node(tag = time.time(),
-                                                   identifier = mode_stats.identifier +INDEXED_PROFILE_STATS,
-                                                   parent = mode_stats,
-                                                   data = Stats(INDEXED_PROFILE_STATS, 0, 0))
-        stat = stats.create_node(tag = time.time(),
-                                 identifier = indexed_stats_node.identifier + name,
-                                 parent = indexed_stats_node,
-                                 data = Stats(name, pathsize(coverage_path), time.time() - start_time))
-        indexed_stats_node.data += stat.data
-        mode_stats.data.time += stat.data.time
-        mode_stats.data.size = max(mode_stats.data.size, indexed_stats_node.data.size)
-
-        logger.info(f"{name}: Done converting raw profiles into indexed profiles - {humanfriendly.format_timespan(stat.data.time)}.")
-
-        # 2. Transform every indexed profile into an lcov trace file,
-        #    after this step, the dependency upon the build artifacts
-        #    ends and processing of the files can be done using the source
-        #    code only.
-
-        logger.info(f"{name}: Converting indexed profiles into lcov trace files.")
-        start_time = time.time()
-        if len(merge_result.errors) > 0:
+                                                           path_for_merged = coverage_path,
+                                                           clear_on_success = (not options.coverage_keep_raw),
+                                                           semaphore = semaphore,
+                                                           logger = logger)
+        if merge_result.errors:
             raise RuntimeError(merge_result.errors)
+        logger.info(f"{mode}: indexed {len(raw_profiles)} raw profiles - {time.time() - step_start:.2f}s")
+
+        # 2. Export each binary's profile as an lcov trace; after this step only the sources are needed.
+        step_start = time.time()
         await coverage_utils.profdata_to_lcov(profiles = merge_result.generated_profiles,
                                               excludes = sources_to_exclude,
                                               known_file_ids = files_to_ids_map,
                                               clear_on_success = (not options.coverage_keep_indexed),
                                               semaphore = semaphore,
-                                              logger = logger
-                                              )
-        lcov_conversion_stats_node = stats.get_node(mode_stats.identifier + LCOV_CONVERSION_STATS)
-        if not lcov_conversion_stats_node:
-            lcov_conversion_stats_node = stats.create_node(tag = time.time(),
-                                                           identifier = mode_stats.identifier + LCOV_CONVERSION_STATS,
-                                                           parent = mode_stats,
-                                                           data = Stats(LCOV_CONVERSION_STATS, 0, 0))
-        stat = stats.create_node(tag = time.time(),
-                                 identifier = lcov_conversion_stats_node.identifier + name,
-                                 parent = lcov_conversion_stats_node,
-                                 data = Stats(name, pathsize(coverage_path), time.time() - start_time))
-        lcov_conversion_stats_node.data += stat.data
-        mode_stats.data.time += stat.data.time
-        mode_stats.data.size = max(mode_stats.data.size, lcov_conversion_stats_node.data.size)
+                                              logger = logger)
+        logger.info(f"{mode}: exported {len(merge_result.generated_profiles)} lcov traces - {time.time() - step_start:.2f}s")
 
-        logger.info(f"{name}: Done converting indexed profiles into lcov trace files - {humanfriendly.format_timespan(stat.data.time)}.")
-
-        # 3. combine all tracefiles
-        logger.info(f"{name} in mode {mode}: Combinig lcov trace files.")
-        start_time = time.time()
-        trace_files = list(coverage_path.glob("**/*.info"))
-        target_trace_file = coverage_path / (name + ".info")
-        if len(trace_files) == 0: # No coverage data, can skip
-            logger.warning(f"{name} in mode  {mode}: No coverage tracefiles found")
-            return
-        # Merge even a single file: it normalizes llvm-cov's output, so the merges below may just copy.
-        await coverage_utils.lcov_combine_traces(lcovs = trace_files,
-                                                 output_lcov = target_trace_file,
+        # 3. Merge the traces of the binaries into the mode's trace.
+        step_start = time.time()
+        mode_trace = coverage_path / f"{mode}_coverage.info"
+        await coverage_utils.lcov_combine_traces(lcovs = [p.with_suffix(".info") for p in merge_result.generated_profiles],
+                                                 output_lcov = mode_trace,
                                                  clear_on_success = (not options.coverage_keep_lcovs),
                                                  semaphore = semaphore,
                                                  logger = logger)
-        lcov_merge_stats_node = stats.get_node(mode_stats.identifier + LCOV_SUITES_MEREGE_STATS)
-        if not lcov_merge_stats_node:
-            lcov_merge_stats_node = stats.create_node(tag = time.time(),
-                                                      identifier = mode_stats.identifier + LCOV_SUITES_MEREGE_STATS,
-                                                      parent = mode_stats,
-                                                      data = Stats(LCOV_SUITES_MEREGE_STATS, 0, 0))
-        stat = stats.create_node(tag = time.time(),
-                                 identifier = lcov_merge_stats_node.identifier + name,
-                                 parent = lcov_merge_stats_node,
-                                 data = Stats(name, pathsize(coverage_path), time.time() - start_time))
-        lcov_merge_stats_node.data += stat.data
-        mode_stats.data.time += stat.data.time
-        mode_stats.data.size = max(mode_stats.data.size, lcov_merge_stats_node.data.size)
+        logger.info(f"{mode}: merged the lcov traces - {time.time() - step_start:.2f}s")
+        return mode_trace
 
-        suits_trace_files.setdefault(mode, {})[name] = target_trace_file
-        logger.info(f"{name}: Done combinig lcov trace files - {humanfriendly.format_timespan(stat.data.time)}")
-
-    await asyncio.gather(*(process_suite(*suite) for suite in ran_suites))
-    if not suits_trace_files:
+    mode_traces = [t for t in await asyncio.gather(*(process_mode(mode) for mode in sorted(modes_for_coverage))) if t]
+    if not mode_traces:
         logger.warning("No coverage trace files were produced, skipping the reports.")
         return
 
-    async def combine_merged_traces(traces, target):
-        traces = list(traces)
-        if len(traces) == 1: # Already a merge output, so normalized.
-            shutil.copyfile(traces[0], target)
-        else:
-            await coverage_utils.lcov_combine_traces(lcovs = traces, output_lcov = target,
-                                                     semaphore = semaphore, logger = logger)
-
-    #4. combine the suite lcovs into per mode trace files
-    modes_trace_files  = {}
-    for mode, suite_traces in sorted(suits_trace_files.items()):
-
-        target_trace_file = coverage_utils.coverage_dir(pathlib.Path(options.tmpdir) / mode) / f"{mode}_coverage.info"
-        start_time = time.time()
-        logger.info(f"Consolidating trace files for mode {mode}.")
-        # Suites finish in any order; merge in a fixed one so the trace is reproducible.
-        await combine_merged_traces([suite_traces[name] for name in sorted(suite_traces)], target_trace_file)
-        mode_stats = stats[mode]
-        stat = stats.create_node(tag = time.time(),
-                                 identifier = mode_stats.identifier + LCOV_MODES_MERGE_STATS,
-                                 parent = mode_stats,
-                                 data = Stats(LCOV_MODES_MERGE_STATS, None, time.time() - start_time))
-        mode_stats.data.time += stat.data.time
-        ROOT_NODE.data.size += mode_stats.data.size
-        modes_trace_files[mode] = target_trace_file
-        logger.info(f"Done consolidating trace files for mode {mode} - time: {humanfriendly.format_timespan(stat.data.time)}.")
-    #5. create one consolidated file with all trace information
-    logger.info(f"Consolidating all trace files for this run.")
-    start_time = time.time()
+    # 4. Merge the traces of the modes.
+    step_start = time.time()
     target_trace_file = pathlib.Path(options.tmpdir) / "test_coverage.info"
-    await combine_merged_traces(modes_trace_files.values(), target_trace_file)
-    stats.create_node(tag = time.time(),
-                      identifier = LCOV_MERGE_ALL_STATS,
-                      parent = ROOT_NODE,
-                      data = Stats(LCOV_MERGE_ALL_STATS, None, time.time() - start_time))
-    logger.info(f"Done consolidating all trace files for this run - time: {humanfriendly.format_timespan(time.time() - start_time)}.")
+    if len(mode_traces) == 1: # Already a merge output, so normalized.
+        shutil.copyfile(mode_traces[0], target_trace_file)
+    else:
+        await coverage_utils.lcov_combine_traces(lcovs = mode_traces, output_lcov = target_trace_file,
+                                                 semaphore = semaphore, logger = logger)
+    logger.info(f"merged the modes' traces - {time.time() - step_start:.2f}s")
 
     logger.info(f"Creating textual and Cobertura reports.")
     # Read the final trace once and summarize it here: `lcov --summary` and `lcov --list` re-parse it in Perl.
@@ -805,14 +647,8 @@ async def process_coverage(options):
     cobertura_report = pathlib.Path(options.tmpdir) / "test_coverage.cobertura.xml"
     final_trace.write_cobertura(cobertura_report)
     logger.info(f"Done creating the Cobertura report for SonarQube. ({cobertura_report})")
-    total_processing_time = time.time() - total_processing_time
-    ROOT_NODE.data.time = total_processing_time
-
-    stats_str ="\n" + stats.show(stdout=False,
-                                 data_property="asstring")
-    summary = ["\n" + l for l in summary]
-    logger.info(stats_str)
-    logger.info("".join(summary))
+    logger.info(f"Coverage processing done in {time.time() - total_processing_time:.2f}s"
+                + "".join("\n" + l for l in summary))
 
 
 if __name__ == "__main__":
