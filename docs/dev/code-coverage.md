@@ -31,6 +31,8 @@ Building scylla with coverage instrumentation is done by adding the `--coverage`
 
 NOTE: when adding the `--coverage` all build modes that are configured are going to be built with coverage instrumentation.
 
+NOTE: `--coverage` is not supported with `--use-cmake`; a CMake build collects coverage only in the `coverage` mode.
+
 NOTE: Coverage instrumentation incurs some performance penalty but it is hard to determine exactly
 how much.
 

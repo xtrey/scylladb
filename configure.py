@@ -909,6 +909,9 @@ if args.help:
     arg_parser.exit()
 if args.skip_conan and args.install_dependencies_only:
     arg_parser.error('--i-am-a-masochist and --install-dependencies-only are mutually exclusive')
+if args.use_cmake and args.coverage:
+    # configure_using_cmake() doesn't pass it on, so the build would silently be uninstrumented.
+    arg_parser.error('--coverage is not supported with --use-cmake, use --mode=coverage instead')
 
 PROFILES_LIST_FILE_NAME = "coverage_sources.list"
 
